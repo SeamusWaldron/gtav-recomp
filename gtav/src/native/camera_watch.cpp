@@ -25,6 +25,10 @@ REXCVAR_DEFINE_INT32(gtav_vr_watch_camera, 0, "GTAV",
 REXCVAR_DEFINE_UINT32(gtav_vr_watch_guest, 0, "GTAV",
                       "VR research (macOS): with --gtav_vr_watch_camera, watch these 64 bytes at a "
                       "guest address instead of the viewport");
+REXCVAR_DEFINE_UINT32(gtav_vr_watch_pointer, 0, "GTAV",
+                      "VR research (macOS): with --gtav_vr_watch_guest, read a guest pointer here "
+                      "when the watch starts and watch at that pointer plus gtav_vr_watch_guest "
+                      "(decimal), e.g. a heap object's field");
 REXCVAR_DEFINE_BOOL(gtav_vr_watch_reads, false, "GTAV",
                     "VR research (macOS): the watch also catches reads (pages made inaccessible)");
 REXCVAR_DEFINE_BOOL(gtav_vr_watch_copies, false, "GTAV",
@@ -286,7 +290,14 @@ void Run(int delay_seconds) {
   std::this_thread::sleep_for(std::chrono::seconds(delay_seconds));
   g_page_size = size_t(getpagesize());
   uint8_t* base = REX_KERNEL_MEMORY()->virtual_membase();
-  const uint32_t guest = REXCVAR_GET(gtav_vr_watch_guest);
+  uint32_t guest = REXCVAR_GET(gtav_vr_watch_guest);
+  if (const uint32_t pointer = REXCVAR_GET(gtav_vr_watch_pointer)) {
+    const uint32_t object = LoadBE(rex::memory::GuestPtr(base, pointer));
+    REXLOG_INFO("[vr] watch pointer 0x{:08X} -> 0x{:08X}; watching 0x{:08X}", pointer, object,
+                object + guest);
+    if (!object) return;
+    guest += object;
+  }
   const int armed_prot = REXCVAR_GET(gtav_vr_watch_reads) ? PROT_NONE : PROT_READ;
   std::vector<uint32_t> viewports;
   std::vector<uint32_t> blocks;  // 64-byte guest blocks

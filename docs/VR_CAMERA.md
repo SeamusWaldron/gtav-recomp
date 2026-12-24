@@ -127,8 +127,62 @@ from it:
 - It does not feed back: on the Mac, with a fixed 30 degree test yaw, the unturned base settled at
   the same direction as with no hook, and the turned one stayed exactly 30 degrees from it.
 
-Not yet confirmed on the headset: shots landing on the dot, no drift while using the stick, and
-recentre.
+On the headset (2026-11-28) this still missed: the picture and dot followed the head, but shots went
+where the unturned camera pointed. The Mac reproduces it (below), so this approach is now only
+`--gtav_vr_turn_frame` (off by default).
+
+### Head aims through the camera's own angles (2026-11-28)
+
+**Testing aim on the Mac.** `--input_script=FILE` plays a pad script once FILE exists (lines
+`start dur buttons lt rt lx ly rx ry`). Holding LT and tapping RT in the story-mode spawn (an
+office, pistol drawn) with `GTAV_NATIVE_SHOT_DIR` captures shows the muzzle flash and the bullet
+holes in the glass against the dot. With `--gtav_vr_test_yaw=12` and the frame turn, the flash
+was about 300 px left of the dot; without any turn it was on the dot.
+
+**What the aim does not read.** Turning more frames changed nothing:
+- The global frame at `0x838E3140` is written by `sub_8235AB18` (from `sub_82376EB8`), after the
+  `sub_8236E880` hook has turned the stack frame, so it was already turned (write watch with
+  `--gtav_vr_watch_guest`; note that the uint32 cvars take decimal, not hex).
+- The camera update blends the directors (`sub_8234A9A0(director, frame)`: copies the incoming frame
+  to `director + 144`, runs the director's update, copies its output frame `director + 272` into the
+  blend). The gameplay director is at `*(0x83A000C4)`. Each camera keeps a frame at `+16`
+  (`sub_8235D338`, a camera's update, copies it to `+144`). A read watch on the director
+  (`--gtav_vr_watch_pointer`) showed the aim camera's update reading only while aiming. Turning
+  the director's frame and every updated camera's frame after the camera update (and putting them
+  back before the next) left the gun exactly as far off.
+
+**What it does read: the camera's own angles.** With `--gtav_vr_diff` (once a second, every
+angle-sized float that changed in the director and the updated cameras) and the right stick held:
+- follow camera, vtable `0x820114C4`: heading at `+928` in radians, `atan2(-forward.x,
+  forward.y)`, falling as the stick turns right (about 0.42 rad/s at 12000), wrapping at +-pi;
+  pitch at `+936`, `asin(forward.z)`.
+- aim camera, vtable `0x82010C84`: no angles; its forward vector at `+704` turns with the stick,
+  and the next camera starts from it (the follow camera that replaced it took its heading from it).
+
+**The follow camera's `+928` / `+936` are only copies.** Writing the head's step there was undone
+by the camera's next update (`--gtav_vr_trace`, ten times a second: heading before the step, after
+it, after the update: 15.5, 15.7, 15.5). They are copied from the real heading and pitch by
+`sub_823112B0(camera, &heading, &pitch)`, which turns those by the stick first; the pointers lead
+outside the camera (`0x7018F4B4` and `0x7018F4B0` in one run, the pitch 4 bytes before the
+heading). Its one direct caller, `sub_8234F028`, never ran on foot (a hook there saw nothing), so
+the hook is on `sub_823112B0` itself. A write watch on the camera's `+928` caught nothing, although
+the value changed: that heap is written through an address the watch does not protect.
+
+**The hook.** At each camera update (`sub_82376EB8`) the head's yaw and pitch (from the rotation
+relative to the recentre pose) are compared with the last update's. The change goes, once per camera
+per update, into the follow camera's real heading and pitch (in `sub_823112B0`, before the stick)
+or turns the aim camera's forward vector (before `sub_8235D338`). A recentre is signalled from the
+headset (`gtav::vr::Recentred()`, when L3+R3 places the screen again) and only re-takes the
+reference, so the current head direction becomes straight ahead without moving the aim. Only a jump
+of more than 1.5 rad in one update is dropped, as a tracking glitch. (The first version dropped
+anything over 20 degrees as a recentre, which on the headset could eat fast turns through a frame
+hitch.) The game then turns its own camera, picture, aim and ped; the stick adds on top. Roll is not
+applied.
+
+On the Mac with `--gtav_vr_test_sweep` (+-30 degrees every 5 s): on foot the follow camera's heading
+swings 60 degrees (-9.4 to 50.7) and the aim camera's 60 degrees (-9.0 to 51.0). With LT/RT the ped
+stays in the aim pose at the same place on screen and the bullet holes land on the dot (within
+about 25 px); the per-second turns sum to about zero over each cycle (no drift).
 
 ## Plan for the hook
 

@@ -249,6 +249,7 @@ extern "C" void gtav_immersive_run(cp_layer_renderer_t layer) {
           if (!placed) {
             screen = PlaceScreen(head);
             placed = true;
+            gtav::vr::Recentred();  // the reference pose moved: not a head turn
             const float height = screen.columns[3].y;
             REXLOG_INFO("[immersive] screen placed {:.2f} m ahead at height {:.2f} m{}", kScreenDistance, height,
                         frames ? " (recentred)" : "");

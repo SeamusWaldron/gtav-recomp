@@ -22,6 +22,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <map>
+#include <string>
+#include <vector>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -35,13 +38,23 @@ REXCVAR_DEFINE_BOOL(gtav_vr_test_sweep, false, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_vr_restore, true, "GTAV",
                     "VR research: put the camera back when the frame update returns");
 REXCVAR_DEFINE_BOOL(gtav_vr_head_aims, true, "GTAV",
-                    "VR: turn the camera frame itself, so the game aims where the head looks (off: "
-                    "only the picture turns, see gtav_vr_turn_copies)");
+                    "VR: the head turns the game camera's own heading and pitch, like the stick, so "
+                    "the game aims where the head looks (off: only the picture turns, see "
+                    "gtav_vr_turn_copies)");
+REXCVAR_DEFINE_BOOL(gtav_vr_turn_frame, false, "GTAV",
+                    "VR: also turn the finished camera frame by the head (the picture follows, roll "
+                    "included; the aim does not). Not with gtav_vr_head_aims, or the turn doubles");
 REXCVAR_DEFINE_BOOL(gtav_vr_turn_copies, true, "GTAV",
                     "VR: turn every copy taken of a game viewport (the render phases take "
                     "theirs with sub_832B84C8)");
 REXCVAR_DEFINE_BOOL(gtav_vr_log, false, "GTAV",
                     "VR: log once a second how the camera was turned");
+REXCVAR_DEFINE_BOOL(gtav_vr_trace, false, "GTAV",
+                    "VR research: log ten times a second the active camera's heading before and "
+                    "after the head's step and after its update");
+REXCVAR_DEFINE_BOOL(gtav_vr_diff, false, "GTAV",
+                    "VR research: log once a second the angle-sized floats that changed in the "
+                    "gameplay director and the cameras updated that frame");
 
 namespace gtav::vr {
 
@@ -101,6 +114,9 @@ void Log(const uint8_t* before, const uint8_t* after) {
                 frames.exchange(0), FloatBE(before + 32), FloatBE(before + 36),
                 FloatBE(before + 40), FloatBE(after + 32), FloatBE(after + 36), FloatBE(after + 40));
 }
+
+std::atomic<uint32_t> g_recentres{0};
+void Recentred() { g_recentres.fetch_add(1, std::memory_order_release); }
 
 void SetHeadRotation(const float rotation[9]) {
   std::lock_guard<std::mutex> lock(g_head_mutex);
@@ -224,17 +240,246 @@ REX_HOOK_RAW(sub_832B84C8) {
   }
 }
 
-// The camera update (sub_82376EB8) builds the frame of the active camera on its stack (matrix
-// rows right, forward, up at +16, +32, +48, position at +64: not the viewport's right, up,
-// back), then hands it to sub_8236E880
-// (r4 = frame, r6 = game viewport), which sets the game viewport from it; afterwards the frame is
-// saved for the game logic (aiming reads it). Turned on the way in, everything downstream sees the
-// head: the viewport, the render copies, the culling and the aim.
+namespace {
+// Head aims: the head turns the game's own camera, the way the right stick does, so the game turns
+// the picture, the aim and the ped itself, and the stick still adds on top.
+//
+// Where the cameras keep their direction (docs/VR_CAMERA.md, "Head aims through the camera's own
+// angles"):
+//   follow camera (vtable 0x820114C4): its update hands its heading and pitch (radians; heading
+//     atan2(-forward.x, forward.y), falling as it turns right; pitch asin(forward.z), world Z up)
+//     by pointer to sub_823112B0(camera, &heading, &pitch), which turns them by the stick and
+//     copies them to +928 / +936. Those two are only copies: written there, the step was lost.
+//   aim camera (vtable 0x82010C84): no angles; its forward vector at +704, which the stick turns
+//     and which the next camera starts from.
+// Each camera update takes the change in the head's yaw and pitch since the last one and adds it
+// there, once per camera. Turning only the finished frame (the earlier approach) turned the
+// picture, but the aim and the ped follow these angles, not the frame.
+constexpr uint32_t kFollowCameraVtable = 0x820114C4;
+constexpr uint32_t kAimCameraVtable = 0x82010C84;
+// A recentre is signalled (Recentred()) and only re-takes the reference. A bigger jump than this
+// in one camera update is a tracking glitch, not a turn; a hitch during a fast turn stays below it.
+constexpr float kGlitchStep = 1.5f;  // radians
+
+bool g_have_head = false;
+uint32_t g_seen_recentres = 0;
+float g_head_yaw = 0, g_head_pitch = 0;      // at the last camera update
+float g_step_yaw = 0, g_step_pitch = 0;      // to add this camera update (yaw: right positive)
+uint32_t g_stepped[4];                       // cameras that took this update's step
+int g_stepped_count = 0;
+
+// Yaw (right positive) and pitch (up positive) of the head's forward, from the rotation in camera
+// axes (column-major; x right, y up, z back, so forward is minus the third column).
+void HeadAngles(const float rot[9], float& yaw, float& pitch) {
+  const float fx = -rot[6], fy = -rot[7], fz = -rot[8];
+  yaw = std::atan2(fx, -fz);
+  pitch = std::asin(std::clamp(fy, -1.0f, 1.0f));
+}
+
+float Wrap(float a) {
+  while (a > float(M_PI)) a -= 2 * float(M_PI);
+  while (a < -float(M_PI)) a += 2 * float(M_PI);
+  return a;
+}
+
+// Called at the start of each camera update: the step since the last one.
+void NextStep() {
+  g_step_yaw = g_step_pitch = 0;
+  g_stepped_count = 0;
+  float rot[9], yaw, pitch;
+  if (!REXCVAR_GET(gtav_vr_head_aims) || !gtav::vr::CurrentRotation(rot)) {
+    g_have_head = false;
+    return;
+  }
+  HeadAngles(rot, yaw, pitch);
+  const uint32_t recentres = gtav::vr::g_recentres.load(std::memory_order_acquire);
+  if (g_have_head && recentres == g_seen_recentres) {
+    const float dy = Wrap(yaw - g_head_yaw), dp = pitch - g_head_pitch;
+    if (std::fabs(dy) < kGlitchStep && std::fabs(dp) < kGlitchStep) g_step_yaw = dy, g_step_pitch = dp;
+  }
+  g_seen_recentres = recentres;
+  g_have_head = true;
+  g_head_yaw = yaw, g_head_pitch = pitch;
+}
+
+// Whether camera still takes this update's step (once per camera per update); records it.
+bool TakeStep(uint32_t camera) {
+  if (g_step_yaw == 0 && g_step_pitch == 0) return false;
+  for (int i = 0; i < g_stepped_count; ++i)
+    if (g_stepped[i] == camera) return false;
+  if (g_stepped_count < 4) g_stepped[g_stepped_count++] = camera;
+  if (REXCVAR_GET(gtav_vr_log)) {
+    static int64_t last = 0;
+    static float sum_yaw = 0;
+    sum_yaw += g_step_yaw;
+    const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now != last) {
+      last = now;
+      REXLOG_INFO("[vr] head steps: {:.2f} deg of yaw in the last second, camera 0x{:08X}, head "
+                  "yaw {:.1f} pitch {:.1f}",
+                  sum_yaw * 180 / M_PI, camera, g_head_yaw * 180 / M_PI, g_head_pitch * 180 / M_PI);
+      sum_yaw = 0;
+    }
+  }
+  return true;
+}
+
+// The aim camera, before its update: its forward vector turned by the step.
+void StepAimCamera(uint8_t* base, uint32_t camera) {
+  using namespace gtav::vr;
+  uint8_t* c = rex::memory::GuestPtr(base, camera);
+  if (LoadBE(c) != kAimCameraVtable) return;
+  float x = FloatBE(c + 704), y = FloatBE(c + 708), z = FloatBE(c + 712);
+  const float len = std::sqrt(x * x + y * y + z * z);
+  if (len < 0.5f || len > 1.5f || !TakeStep(camera)) return;
+  float heading = std::atan2(-x, y) - g_step_yaw;
+  float pitch = std::clamp(std::asin(std::clamp(z / len, -1.0f, 1.0f)) + g_step_pitch, -1.5f, 1.5f);
+  StoreFloatBE(c + 704, -std::sin(heading) * std::cos(pitch));
+  StoreFloatBE(c + 708, std::cos(heading) * std::cos(pitch));
+  StoreFloatBE(c + 712, std::sin(pitch));
+}
+
+// The follow camera's heading and pitch, as sub_823112B0 receives them: turned by the step.
+void StepFollowAngles(uint8_t* base, uint32_t camera, uint32_t heading_addr, uint32_t pitch_addr) {
+  using namespace gtav::vr;
+  if (LoadBE(rex::memory::GuestPtr(base, camera)) != kFollowCameraVtable || !heading_addr ||
+      !pitch_addr || !TakeStep(camera))
+    return;
+  uint8_t* h = rex::memory::GuestPtr(base, heading_addr);
+  uint8_t* p = rex::memory::GuestPtr(base, pitch_addr);
+  StoreFloatBE(h, Wrap(FloatBE(h) - g_step_yaw));
+  StoreFloatBE(p, std::clamp(FloatBE(p) + g_step_pitch, -1.5f, 1.5f));
+}
+
+// --gtav_vr_diff (research): which floats change in the cameras while the stick turns them. Once
+// a second, every big-endian float in the gameplay director (pointer at 0x83A000C4) and the
+// cameras updated since the last second that changed by more than 0.001 and stays within +-10.
+constexpr uint32_t kGameplayDirectorPtr = 0x83A000C4;
+uint32_t g_cameras[8];  // cameras that ran sub_8235D338 since the last camera update
+int g_camera_count = 0;
+
+void LogDiffs(uint8_t* base) {
+  using namespace gtav::vr;
+  static std::map<uint32_t, std::vector<uint8_t>> snapshots;
+  static int64_t last = 0;
+  const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                          std::chrono::steady_clock::now().time_since_epoch()).count();
+  if (now == last) return;
+  last = now;
+  std::vector<std::pair<uint32_t, uint32_t>> objects;  // address, size
+  if (uint32_t director = LoadBE(rex::memory::GuestPtr(base, kGameplayDirectorPtr)))
+    objects.push_back({director, 4096});
+  for (int i = 0; i < g_camera_count; ++i) {
+    objects.push_back({g_cameras[i], 1216});
+    const uint8_t* c = rex::memory::GuestPtr(base, g_cameras[i]);
+    // The follow camera's helpers (sub_823112B0 reads +832 before turning its angles).
+    if (LoadBE(c) == kFollowCameraVtable)
+      for (uint32_t field : {832u, 836u})
+        if (uint32_t helper = LoadBE(c + field); helper >= 0x40000000u)
+          objects.push_back({helper, 1024});
+    REXLOG_INFO("[vr] camera 0x{:08X} vtable 0x{:08X} +704 ({:.3f} {:.3f} {:.3f}) +928 {:.3f} "
+                "+936 {:.3f}",
+                g_cameras[i], LoadBE(c), FloatBE(c + 704), FloatBE(c + 708), FloatBE(c + 712),
+                FloatBE(c + 928), FloatBE(c + 936));
+  }
+  for (auto [addr, size] : objects) {
+    const uint8_t* p = rex::memory::GuestPtr(base, addr);
+    auto& snap = snapshots[addr];
+    if (snap.size() == size) {
+      std::string list;
+      int count = 0;
+      for (uint32_t o = 0; o < size; o += 4) {
+        float a = FloatBE(snap.data() + o), b = FloatBE(p + o);
+        if (!std::isfinite(a) || !std::isfinite(b) || std::fabs(b) > 10 || std::fabs(a) > 10 ||
+            std::fabs(b - a) < 0.001f)
+          continue;
+        if (++count <= 48) list += fmt::format(" +{}:{:.3f}>{:.3f}", o, a, b);
+      }
+      if (count) REXLOG_INFO("[vr] diff 0x{:08X} ({} changed):{}", addr, count, list);
+    }
+    snap.assign(p, p + size);
+  }
+}
+}  // namespace
+
+// The camera update: the directors update their cameras (sub_8235D338 each), blend their frames,
+// set the game viewport (sub_8236E880) and save the global frame at 0x838E3140.
+REX_EXTERN(__imp__sub_82376EB8);
+REX_HOOK_RAW(sub_82376EB8) {
+  NextStep();
+  if (REXCVAR_GET(gtav_vr_diff)) LogDiffs(base);
+  g_camera_count = 0;
+  __imp__sub_82376EB8(ctx, base);
+}
+
+// A camera's update (r3 = camera): the head's step goes into its angles first.
+REX_EXTERN(__imp__sub_8235D338);
+REX_HOOK_RAW(sub_8235D338) {
+  using namespace gtav::vr;
+  const uint32_t camera = ctx.r3.u32;
+  const uint8_t* c = rex::memory::GuestPtr(base, camera);
+  // --gtav_vr_trace: the camera's heading (degrees, game convention: falls turning right) before
+  // the head's step, after it, and after the camera's own update, ten times a second.
+  auto heading = [&] {
+    if (LoadBE(c) == kFollowCameraVtable) return FloatBE(c + 928) * float(180 / M_PI);
+    return std::atan2(-FloatBE(c + 704), FloatBE(c + 708)) * float(180 / M_PI);
+  };
+  const uint32_t vtable = LoadBE(c);
+  const bool trace = REXCVAR_GET(gtav_vr_trace) &&
+                     (vtable == kFollowCameraVtable || vtable == kAimCameraVtable);
+  const float h0 = trace ? heading() : 0;
+  StepAimCamera(base, camera);
+  const float h1 = trace ? heading() : 0;
+  bool seen = false;
+  for (int i = 0; i < g_camera_count; ++i) seen |= g_cameras[i] == camera;
+  if (!seen && g_camera_count < 8) g_cameras[g_camera_count++] = camera;
+  __imp__sub_8235D338(ctx, base);
+  if (trace) {
+    static int64_t last = 0;
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count() / 100;
+    if (now != last) {
+      last = now;
+      REXLOG_INFO("[vr] trace {} head {:.1f} cam {:.1f} +step {:.1f} after {:.1f}",
+                  vtable == kFollowCameraVtable ? "follow" : "aim", g_head_yaw * 180 / M_PI, h0, h1,
+                  heading());
+    }
+  }
+}
+
+// Turns the follow camera's heading and pitch (r4, r5: pointers to them; r3 = camera) by the stick
+// and copies them to +928 / +936. Its one direct caller is sub_8234F028, which a hook there never
+// saw run on foot, so it is also reached some other way. The head's step goes in first.
+REX_EXTERN(__imp__sub_823112B0);
+REX_HOOK_RAW(sub_823112B0) {
+  using namespace gtav::vr;
+  const uint32_t camera = ctx.r3.u32, heading = ctx.r4.u32, pitch = ctx.r5.u32;
+  StepFollowAngles(base, camera, heading, pitch);
+  __imp__sub_823112B0(ctx, base);
+  if (REXCVAR_GET(gtav_vr_trace)) {
+    static int64_t last = 0;
+    const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now != last && heading && pitch) {
+      last = now;
+      REXLOG_INFO("[vr] follow angles: camera 0x{:08X}, heading at 0x{:08X} (camera{:+d}) = {:.3f}, "
+                  "pitch at 0x{:08X} = {:.3f}",
+                  camera, heading, int64_t(heading) - int64_t(camera),
+                  FloatBE(rex::memory::GuestPtr(base, heading)), pitch,
+                  FloatBE(rex::memory::GuestPtr(base, pitch)));
+    }
+  }
+}
+
+// Sets the game viewport (r6) from the blended frame (r4; rows right, forward, up at +16, +32,
+// +48, position at +64). With --gtav_vr_turn_frame the frame is turned here instead: the picture
+// and the global frame follow the head, roll included, but the aim and the ped do not.
 REX_EXTERN(__imp__sub_8236E880);
 REX_HOOK_RAW(sub_8236E880) {
   using namespace gtav::vr;
   float rot[9];
-  if (REXCVAR_GET(gtav_vr_head_aims) && CurrentRotation(rot)) {
+  if (REXCVAR_GET(gtav_vr_turn_frame) && CurrentRotation(rot)) {
     uint8_t* frame = rex::memory::GuestPtr(base, ctx.r4.u32);
     // As right, up, back rows (the order Turn and the head rotation use), and back again.
     uint8_t m[64], before[64];

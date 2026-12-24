@@ -9,4 +9,8 @@ namespace gtav::vr {
 // Column-major, 9 floats. Identity (or never called) leaves the camera alone.
 void SetHeadRotation(const float rotation[9]);
 
+// The recentre pose moved (the rotation jumps): the game camera takes the next rotation as its
+// new reference instead of turning by the jump.
+void Recentred();
+
 }  // namespace gtav::vr
