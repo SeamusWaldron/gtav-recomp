@@ -199,6 +199,11 @@ struct FramePacket {
   ByteArena fence_arena;
   static constexpr uint32_t kFenceBit = 0x80000000u;
   uint32_t front_buffer = 0;  // guest texture object passed to Swap
+  // VR: the head pose the frame was drawn for (vr_camera.h RenderPose): yaw, pitch (radians),
+  // vertical field of view (degrees), and the recentre count it belongs to. Not valid: none.
+  float vr_pose[3] = {0, 0, 0};
+  uint32_t vr_recentres = 0;
+  bool vr_pose_valid = false;
 
   uint32_t Push(const void* data, uint32_t size) {
     uint32_t at = uint32_t(arena.size());
@@ -216,6 +221,7 @@ struct FramePacket {
     arena.clear();
     fence_arena.clear();
     front_buffer = 0;
+    vr_pose_valid = false;
   }
   const uint8_t* At(uint32_t offset) const {
     return offset & kFenceBit ? fence_arena.data() + (offset & ~kFenceBit) : arena.data() + offset;

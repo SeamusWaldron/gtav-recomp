@@ -192,3 +192,29 @@ compositor already has the pose from ARKit (`gtav/src/visionos/immersive.mm`). K
 position at first: rotation only, so phase 3 cannot move the player. On the screen in the room the
 picture then turns with the head. Once that works, the phase 3 display shows the frame head-locked,
 at the pose it was rendered for, instead of on a fixed screen.
+
+## Showing the frame at its render pose (2026-12-24)
+
+Each frame now carries the head pose it was rendered for. The camera update hook on
+`sub_8236E880` records the frame's forward vector with the head yaw, pitch and field of view
+(frame `+96`, degrees, vertical: 50 on foot, 30-40 in play, lower when aiming). The render
+phases' viewport copies (`sub_832B84C8`, render thread) find the matching entry by forward
+vector, so the pose belongs to the frame actually drawn, whatever the lag between the threads.
+About 80% of the copies match (the rest are other viewports; a miss keeps the last pose). The
+pose travels in `FramePacket::vr_pose` to the renderer and is published with the frame's
+MTLTexture (`gtav_immersive_publish`).
+
+Two displays were built on it and tried on the headset. Both stay behind switches, off by
+default (the fixed screen is the default):
+
+- `--gtav_vr_head_locked`: the frame is drawn in its render direction at the game's field of view.
+  Unusable alone: head aims turns the camera with the head, so the 30-50 degree picture stays
+  centred on the gaze, and its edges (minimap, HUD) can't be looked at.
+- `--gtav_vr_surround` (with head-locked): every frame is also painted into a 4096x2048
+  equirectangular panorama fixed in the room (`--gtav_vr_surround_inset`, default 0.8, keeps the
+  HUD out). It works mechanically (about 60 paints a second on the headset), but it still reads
+  as a screen moving over an older backdrop.
+
+The owner's target is a full 360-degree live surround. Next: show the game's own reflection
+cubemap as a stopgap surround, then prove replaying the world passes in a second direction with
+CPU culling widened (see the plan in the session notes).

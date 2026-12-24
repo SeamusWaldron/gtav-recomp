@@ -26,9 +26,19 @@ void gtav_immersive_run(cp_layer_renderer_t layer);
 // True while the compositor loop runs (the native renderer then renders for it, not a window).
 bool gtav_immersive_active(void);
 
+// The head pose a frame was rendered for (vr_camera.h RenderPose): yaw (right positive) and pitch
+// (up positive) in radians relative to the recentre pose, the vertical field of view in degrees,
+// and the recentre count it belongs to.
+typedef struct GtavImmersivePose {
+  float yaw, pitch, fov;
+  unsigned recentres;
+  bool valid;
+} GtavImmersivePose;
+
 // Native renderer: the newest finished game frame, an id<MTLTexture> (BGRA8, gamma-encoded) the
-// GPU is done writing. The loop keeps it until the next one; null clears it.
-void gtav_immersive_publish(void* mtl_texture);
+// GPU is done writing, and the pose it was rendered for (null or not valid: none). The loop keeps
+// it until the next one; a null texture clears it.
+void gtav_immersive_publish(void* mtl_texture, const GtavImmersivePose* pose);
 
 #ifdef __cplusplus
 }
