@@ -9,6 +9,8 @@
 #include "immersive.h"
 
 #import <GameController/GameController.h>
+#import <UIKit/UIKit.h>
+#include <SDL3/SDL.h>
 #import <QuartzCore/QuartzCore.h>
 #import <Metal/Metal.h>
 #include <ARKit/ARKit.h>
@@ -24,6 +26,24 @@
 #include "../vr_camera.h"
 
 namespace {
+
+// The launch window (App.swift) holds SDL's hidden game window, which sizes its scene to 1280x720:
+// an empty window with a grab bar in the room. Once the game draws in the space, that scene is
+// closed. SwiftUI cannot do it: the game's main loop never hands the main queue back to it, so
+// this goes through SDL's own main-thread callbacks. (Closing it before the game starts leaves
+// SDL to put its window in the immersive scene, and the system kills the app.)
+void CloseLauncherScene(void*) {
+  for (UIScene* scene in UIApplication.sharedApplication.connectedScenes) {
+    if (![scene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) continue;
+    REXLOG_INFO("[immersive] closing the launch window's scene");
+    [UIApplication.sharedApplication requestSceneSessionDestruction:scene.session
+                                                            options:nil
+                                                       errorHandler:^(NSError* error) {
+                                                         REXLOG_WARN("[immersive] launch window close failed: {}",
+                                                                     error.localizedDescription.UTF8String);
+                                                       }];
+  }
+}
 
 constexpr float kScreenDistance = 3.0f;  // metres in front of the player
 constexpr float kScreenHalfWidth = 1.6f;
@@ -197,6 +217,7 @@ extern "C" void gtav_immersive_run(cp_layer_renderer_t layer) {
   uint64_t frames = 0, tracked = 0;
   CFTimeInterval recentre_since = 0;  // when L3 + R3 went down; 0 while not held
   bool recentre_armed = true;         // one recentre per press
+  bool launcher_closed = false;       // CloseLauncherScene sent
 
   for (bool running = true; running;) {
     @autoreleasepool {
@@ -234,6 +255,10 @@ extern "C" void gtav_immersive_run(cp_layer_renderer_t layer) {
       {
         std::lock_guard<std::mutex> lock(g_game_mutex);
         game = g_game_texture;
+      }
+      if (game && !launcher_closed) {
+        launcher_closed = true;
+        SDL_RunOnMainThread(CloseLauncherScene, nullptr, false);
       }
       id<MTLCommandBuffer> cmd = [queue commandBuffer];
       for (cp_drawable_t drawable : Drawables(frame)) {
