@@ -802,6 +802,8 @@ class Renderer {
   void* immersive_mtl_[kImmersiveImages] = {};
   uint32_t immersive_next_ = 0;
   int32_t slot_image_[Backend::kFramesInFlight] = {-1, -1};
+  // The VR render pose of each slot's frame (FramePacket::vr_pose), published with its image.
+  GtavImmersivePose slot_pose_[Backend::kFramesInFlight] = {};
 
   void CreateImmersiveTargets() {
     auto* vdev = static_cast<plume::VulkanDevice*>(device_.get());
@@ -886,7 +888,7 @@ class Renderer {
     in_flight_[slot] = false;
 #if GTAV_IMMERSIVE
     if (slot_image_[slot] >= 0) {  // that frame is finished: show it
-      gtav_immersive_publish(immersive_mtl_[slot_image_[slot]]);
+      gtav_immersive_publish(immersive_mtl_[slot_image_[slot]], &slot_pose_[slot]);
       slot_image_[slot] = -1;
     }
 #endif
@@ -1433,6 +1435,8 @@ class Renderer {
         queue_cmd_->executeCommandLists(&l, 1, nullptr, 0, nullptr, 0, fence);
       });
       slot_image_[slot] = int32_t(image);
+      slot_pose_[slot] = {frame.vr_pose[0], frame.vr_pose[1], frame.vr_pose[2], frame.vr_recentres,
+                          frame.vr_pose_valid};
     } else
 #endif
     {

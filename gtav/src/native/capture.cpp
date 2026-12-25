@@ -13,6 +13,7 @@
 #include "renderer.h"
 #include "shaders.h"
 #include "xenos_regs.h"
+#include "../vr_camera.h"
 
 #include <unordered_map>
 #include <vector>
@@ -1247,6 +1248,11 @@ void OnCaptureSwap(uint32_t front_buffer) {
   if (!Active()) return;
   g_packet.index = frame;
   g_packet.front_buffer = front_buffer;
+  if (const gtav::vr::RenderPose pose = gtav::vr::CurrentRenderPose(); pose.valid) {
+    g_packet.vr_pose[0] = pose.yaw, g_packet.vr_pose[1] = pose.pitch, g_packet.vr_pose[2] = pose.fov;
+    g_packet.vr_recentres = pose.recentres;
+    g_packet.vr_pose_valid = true;
+  }
   if (REXCVAR_GET(gtav_native) == "on") NoteGuestSwap(frame);
   {
     static size_t max_bytes = 0, max_draws = 0, max_inline = 0;

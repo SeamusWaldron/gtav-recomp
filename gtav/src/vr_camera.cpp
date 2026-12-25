@@ -37,13 +37,16 @@ REXCVAR_DEFINE_BOOL(gtav_vr_test_sweep, false, "GTAV",
                     "VR test: swing the game camera 30 degrees left and right every 5 s");
 REXCVAR_DEFINE_BOOL(gtav_vr_restore, true, "GTAV",
                     "VR research: put the camera back when the frame update returns");
-REXCVAR_DEFINE_BOOL(gtav_vr_head_aims, true, "GTAV",
+REXCVAR_DEFINE_BOOL(gtav_vr_head_aims, false, "GTAV",
                     "VR: the head turns the game camera's own heading and pitch, like the stick, so "
-                    "the game aims where the head looks (off: only the picture turns, see "
-                    "gtav_vr_turn_copies)");
-REXCVAR_DEFINE_BOOL(gtav_vr_turn_frame, false, "GTAV",
-                    "VR: also turn the finished camera frame by the head (the picture follows, roll "
-                    "included; the aim does not). Not with gtav_vr_head_aims, or the turn doubles");
+                    "the game aims where the head looks. The third-person camera then swings around "
+                    "the player and smooths the turn, so a frame shown at the head's pose does not "
+                    "hold still (off: gtav_vr_turn_frame or gtav_vr_turn_copies)");
+REXCVAR_DEFINE_BOOL(gtav_vr_turn_frame, true, "GTAV",
+                    "VR: turn the finished camera frame by the head's yaw and pitch, in place: the "
+                    "camera stays where the game put it and only looks where the head looks, exactly "
+                    "as far, so the frame shown at that pose holds still in the room. The aim does "
+                    "not follow the head. Not with gtav_vr_head_aims, or the turn doubles");
 REXCVAR_DEFINE_BOOL(gtav_vr_turn_copies, true, "GTAV",
                     "VR: turn every copy taken of a game viewport (the render phases take "
                     "theirs with sub_832B84C8)");
@@ -52,6 +55,25 @@ REXCVAR_DEFINE_BOOL(gtav_vr_log, false, "GTAV",
 REXCVAR_DEFINE_BOOL(gtav_vr_trace, false, "GTAV",
                     "VR research: log ten times a second the active camera's heading before and "
                     "after the head's step and after its update");
+REXCVAR_DEFINE_BOOL(gtav_vr_head_locked, true, "GTAV",
+                    "VR: show each game frame in the direction the head had when it was rendered, "
+                    "sized to its field of view, so the world holds still around the player (off: "
+                    "on a screen fixed in the room). With gtav_vr_fov the frame fills the view");
+REXCVAR_DEFINE_DOUBLE(gtav_vr_fov, 80.0, "GTAV",
+                      "VR: the game camera's vertical field of view in degrees, so the frame shown "
+                      "at its render pose fills the headset's view (0: the game's own, 30-50 "
+                      "degrees, which leaves a small picture following the gaze). Aiming no longer "
+                      "zooms while it is set");
+REXCVAR_DEFINE_BOOL(gtav_vr_surround, false, "GTAV",
+                    "VR (with gtav_vr_head_locked): paint every game frame onto a panorama fixed in "
+                    "the room at its render pose, so the world surrounds the player; where the player "
+                    "is not looking shows the last view seen there");
+REXCVAR_DEFINE_DOUBLE(gtav_vr_surround_inset, 0.8, "GTAV",
+                      "VR: the part of each frame painted into the panorama (1: all of it), so the "
+                      "HUD at the frame's edges is not stamped around the room");
+REXCVAR_DEFINE_DOUBLE(gtav_vr_fov_scale, 1.0, "GTAV",
+                      "VR: multiplies the game's field of view when sizing the head-locked frame "
+                      "(tuning: the world should hold still while the head turns)");
 REXCVAR_DEFINE_BOOL(gtav_vr_diff, false, "GTAV",
                     "VR research: log once a second the angle-sized floats that changed in the "
                     "gameplay director and the cameras updated that frame");
@@ -117,11 +139,71 @@ void Log(const uint8_t* before, const uint8_t* after) {
 
 std::atomic<uint32_t> g_recentres{0};
 void Recentred() { g_recentres.fetch_add(1, std::memory_order_release); }
+uint32_t RecentreCount() { return g_recentres.load(std::memory_order_acquire); }
 
 void SetHeadRotation(const float rotation[9]) {
   std::lock_guard<std::mutex> lock(g_head_mutex);
   std::memcpy(g_head, rotation, sizeof(g_head));
   g_head_set.store(true, std::memory_order_release);
+}
+
+bool HeadLockedDisplay() { return REXCVAR_GET(gtav_vr_head_locked); }
+bool SurroundDisplay() { return REXCVAR_GET(gtav_vr_head_locked) && REXCVAR_GET(gtav_vr_surround); }
+float SurroundInset() { return std::clamp(float(REXCVAR_GET(gtav_vr_surround_inset)), 0.1f, 1.0f); }
+
+// Render poses. The camera update (update thread) records, for each frame it builds, the frame's
+// forward vector with the head pose that turned it. The render phases (render thread, possibly a
+// frame or two later) copy the game viewport with sub_832B84C8; its camera matrix's forward picks
+// the recorded entry, so the pose belongs to the frame actually drawn, whatever the lag between
+// the threads.
+struct PoseEntry {
+  float forward[3];
+  RenderPose pose;
+};
+std::mutex g_pose_mutex;
+PoseEntry g_poses[8];
+uint32_t g_pose_next = 0;
+RenderPose g_render_pose;  // the frame being drawn
+struct PoseStats {
+  uint32_t matched = 0, missed = 0;
+};
+PoseStats g_pose_stats;
+
+void RecordPose(const float forward[3], const RenderPose& pose) {
+  std::lock_guard<std::mutex> lock(g_pose_mutex);
+  PoseEntry& e = g_poses[g_pose_next++ % 8];
+  std::memcpy(e.forward, forward, sizeof(e.forward));
+  e.pose = pose;
+}
+
+// A render phase copied a game viewport whose camera looks along forward.
+void MatchPose(const float forward[3]) {
+  std::lock_guard<std::mutex> lock(g_pose_mutex);
+  float best = 0.99999f;
+  const PoseEntry* found = nullptr;
+  for (const PoseEntry& e : g_poses) {
+    if (!e.pose.valid) continue;
+    const float d = e.forward[0] * forward[0] + e.forward[1] * forward[1] + e.forward[2] * forward[2];
+    if (d > best) best = d, found = &e;
+  }
+  if (found) {
+    g_render_pose = found->pose;
+    g_pose_stats.matched++;
+  } else {
+    g_pose_stats.missed++;
+  }
+}
+
+RenderPose CurrentRenderPose() {
+  std::lock_guard<std::mutex> lock(g_pose_mutex);
+  if (REXCVAR_GET(gtav_vr_log) && g_pose_stats.matched + g_pose_stats.missed >= 600) {
+    REXLOG_INFO("[vr] render poses: {} viewport copies matched a camera update, {} did not; now yaw "
+                "{:.1f} pitch {:.1f} fov {:.1f}",
+                g_pose_stats.matched, g_pose_stats.missed, g_render_pose.yaw * 180 / M_PI,
+                g_render_pose.pitch * 180 / M_PI, g_render_pose.fov);
+    g_pose_stats = {};
+  }
+  return g_render_pose;
 }
 
 }  // namespace gtav::vr
@@ -173,7 +255,8 @@ REX_HOOK_RAW(sub_8231E430) {
   const uint32_t self = ctx.r3.u32;
   __imp__sub_8231E430(ctx, base);
   float rot[9];
-  if (REXCVAR_GET(gtav_vr_head_aims) || !g_in_view_update || self != kCameraObject ||
+  if (REXCVAR_GET(gtav_vr_head_aims) || REXCVAR_GET(gtav_vr_turn_frame) || !g_in_view_update ||
+      self != kCameraObject ||
       !CurrentRotation(rot))
     return;
   uint8_t* m = rex::memory::GuestPtr(base, kCameraMatrix);
@@ -222,11 +305,16 @@ REX_HOOK_RAW(sub_832B84C8) {
   using namespace gtav::vr;
   const uint32_t dst = ctx.r3.u32, src = ctx.r4.u32;
   __imp__sub_832B84C8(ctx, base);
-  if (REXCVAR_GET(gtav_vr_head_aims) || !REXCVAR_GET(gtav_vr_turn_copies) ||
-      dst == kCameraObject + 2192)
+  if (dst == kCameraObject + 2192 || !IsGameViewport(base, src)) return;
+  if (REXCVAR_GET(gtav_vr_head_aims) || REXCVAR_GET(gtav_vr_turn_frame)) {
+    // A render phase's copy: which camera update's frame it draws (forward = minus the back row).
+    const uint8_t* m = rex::memory::GuestPtr(base, dst + 192);
+    const float forward[3] = {-FloatBE(m + 32), -FloatBE(m + 36), -FloatBE(m + 40)};
+    MatchPose(forward);
     return;
+  }
   float rot[9];
-  if (!IsGameViewport(base, src) || !CurrentRotation(rot)) return;
+  if (!REXCVAR_GET(gtav_vr_turn_copies) || !CurrentRotation(rot)) return;
   uint8_t* m = rex::memory::GuestPtr(base, dst + 192);
   Turn(m, rot, m + 64);
   if (REXCVAR_GET(gtav_vr_log)) {
@@ -287,13 +375,13 @@ void NextStep() {
   g_step_yaw = g_step_pitch = 0;
   g_stepped_count = 0;
   float rot[9], yaw, pitch;
-  if (!REXCVAR_GET(gtav_vr_head_aims) || !gtav::vr::CurrentRotation(rot)) {
+  if (!gtav::vr::CurrentRotation(rot)) {
     g_have_head = false;
     return;
   }
   HeadAngles(rot, yaw, pitch);
   const uint32_t recentres = gtav::vr::g_recentres.load(std::memory_order_acquire);
-  if (g_have_head && recentres == g_seen_recentres) {
+  if (REXCVAR_GET(gtav_vr_head_aims) && g_have_head && recentres == g_seen_recentres) {
     const float dy = Wrap(yaw - g_head_yaw), dp = pitch - g_head_pitch;
     if (std::fabs(dy) < kGlitchStep && std::fabs(dp) < kGlitchStep) g_step_yaw = dy, g_step_pitch = dp;
   }
@@ -478,8 +566,12 @@ REX_HOOK_RAW(sub_823112B0) {
 REX_EXTERN(__imp__sub_8236E880);
 REX_HOOK_RAW(sub_8236E880) {
   using namespace gtav::vr;
-  float rot[9];
-  if (REXCVAR_GET(gtav_vr_turn_frame) && CurrentRotation(rot)) {
+  if (REXCVAR_GET(gtav_vr_turn_frame) && !REXCVAR_GET(gtav_vr_head_aims) && g_have_head) {
+    // The head's yaw and pitch at this update, without roll: the same turn the headset undoes
+    // when it shows the frame (immersive.mm FrameAxes), so the world holds still.
+    const float cy = std::cos(-g_head_yaw), sy = std::sin(-g_head_yaw);
+    const float cp = std::cos(g_head_pitch), sp = std::sin(g_head_pitch);
+    const float rot[9] = {cy, 0, -sy, sy * sp, cp, cy * sp, sy * cp, -sp, cy * cp};
     uint8_t* frame = rex::memory::GuestPtr(base, ctx.r4.u32);
     // As right, up, back rows (the order Turn and the head rotation use), and back again.
     uint8_t m[64], before[64];
@@ -494,5 +586,22 @@ REX_HOOK_RAW(sub_8236E880) {
     for (int i = 0; i < 3; ++i) StoreFloatBE(frame + 32 + 4 * i, -FloatBE(m + 32 + 4 * i));
     if (REXCVAR_GET(gtav_vr_log)) Log(before, m);
   }
+  const uint32_t frame_addr = ctx.r4.u32;
+  // Widen the field of view before the viewport (and from it the CPU culling frustum) is built.
+  const double vr_fov = REXCVAR_GET(gtav_vr_fov);
+  if (vr_fov > 1.0 && vr_fov < 170.0 && g_have_head) {
+    StoreFloatBE(rex::memory::GuestPtr(base, frame_addr) + 96, float(vr_fov));
+  }
   __imp__sub_8236E880(ctx, base);
+  // The pose this frame was built for, to find again when it is drawn (RecordPose).
+  if (!g_have_head) return;
+  const uint8_t* frame = rex::memory::GuestPtr(base, frame_addr);
+  const float forward[3] = {FloatBE(frame + 32), FloatBE(frame + 36), FloatBE(frame + 40)};
+  const float fov = FloatBE(frame + 96) * float(REXCVAR_GET(gtav_vr_fov_scale));
+  if (!(fov > 1.0f && fov < 170.0f)) return;
+  RenderPose pose;
+  pose.yaw = g_head_yaw, pose.pitch = g_head_pitch, pose.fov = fov;
+  pose.recentres = g_seen_recentres;
+  pose.valid = true;
+  RecordPose(forward, pose);
 }
